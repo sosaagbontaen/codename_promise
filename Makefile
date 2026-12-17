@@ -127,7 +127,7 @@ app:
 # HOSTED_URL for a build you intend to carry around.
 device:
 	@DEVICE_ID=$$(xcrun devicectl list devices --json-output /tmp/cp-devices.json >/dev/null 2>&1; \
-		python3 -c "import json;d=json.load(open('/tmp/cp-devices.json'))['result']['devices'];print(next((x['identifier'] for x in d if x.get('connectionProperties',{}).get('tunnelState')!='unavailable'),''))" 2>/dev/null); \
+		python3 -c "import json;d=json.load(open('/tmp/cp-devices.json'))['result']['devices'];print(next((x['identifier'] for x in d if x.get('hardwareProperties',{}).get('platform')=='iOS' and x.get('hardwareProperties',{}).get('reality')=='physical' and x.get('connectionProperties',{}).get('tunnelState')!='unavailable'),''))" 2>/dev/null); \
 	LAN_IP=$$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1); \
 	BASE=$${HOSTED_URL:-http://$$LAN_IP:$(PORT)}; \
 	if [ -z "$$DEVICE_ID" ]; then echo "No connected device found. Plug it in and unlock it."; exit 1; fi; \
