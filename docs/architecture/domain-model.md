@@ -128,7 +128,9 @@ These are enforced in code and covered by tests in
    change. Without this carve-out, dirty-detection loops forever.
 3. `rawText` is written only by the user. No code path leads from formatting to it.
 4. `formattedText` is optional and freely regenerable.
-5. Media is additive: attach and detach only, never modify a file in place.
+5. Media is additive: attach and detach only, never modify a file in place. One exception,
+   ADR-026: a video may be re-saved smaller at the same path, and only once the smaller copy
+   has been checked to be whole.
 6. At most one `SyncState` per `SyncTarget`, enforced by `EntryDraft.syncState(for:)` —
    the only sanctioned way to create one. SwiftData cannot express a uniqueness constraint
    scoped to a parent, so nothing else may append to `syncStates`.

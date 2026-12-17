@@ -554,6 +554,44 @@ simply refuses to let two schema versions describe the same shape (ADR-008a rule
 **When you add a schema version, add its fixture case here.** A migration is untested until
 something has actually been through it, and this is the only suite that can be.
 
+### ADR-026 · Videos are kept at 1080p, and an import's source folder is cleaned up
+**Status:** Accepted · [`VideoShrink.swift`](../../Core/Sources/CodenamePromiseCore/Storage/VideoShrink.swift), [`ImportCopies.swift`](../../Core/Sources/CodenamePromiseCore/Storage/ImportCopies.swift), [`StorageTests.swift`](../../Core/Tests/CodenamePromiseCoreTests/StorageTests.swift)
+
+On the first real journal the app took 90 GB of a phone. Two causes, both ours:
+
+1. **Videos were stored exactly as the camera wrote them.** Invariant 5 kept every original
+   untouched, which for photos costs little (28,000 of them were 19 GB) and for 4K video costs
+   everything: 1,259 videos were 63 GB, up to 2 GB each.
+2. **A journal copied in over the cable stayed behind.** Documents was opened to Files and
+   Finder so an export could be copied straight onto the phone and imported without iCloud.
+   The import copies every file into the media store, and nothing removed the folder it came
+   from: 26.6 GB of the same photos and videos, twice.
+
+**Decided:**
+
+- A video is re-saved at 1080p HEVC (`AVAssetExportPresetHEVC1920x1080`, what Fill in from
+  Photos already stores) when it's over 1080p or over 10 Mbps and at least 8 MB. The copy
+  replaces the original at the same path, so no record changes and sync isn't dirtied
+  (`contentHash` covers media ids only). It replaces it only if it has a picture, kept its
+  sound, is within 1% (or half a second) of the original's length, and is at most 80% of its
+  size; otherwise the original stays. The swap is `FileManager.replaceItemAt`, so a crash
+  leaves one file or the other. The recording date is carried over explicitly, since an
+  export stamps the new file's header with the export time.
+- The first pass over a journal is asked for, on the Storage page, because it's long and best
+  done plugged in. After it, new videos are re-saved as they arrive, when the app becomes
+  active. A failed export isn't recorded, so it's tried again; a settled answer (not worth it,
+  or not good enough) is, in `VideoShrinkLedger`, so each video is worked on at most once.
+- Photos are untouched. They were never the problem, and re-encoding them would cost quality
+  for little room.
+- The import's source folder is cleaned up only on request, and only file by file: a photo or
+  video in Documents goes if the media store holds a byte-identical copy (same size, then the
+  same SHA-256). Text files always stay, as does anything without a proven copy.
+
+**Consequence:** "the original is never replaced" no longer holds for video. The full-size
+original is gone once its copy is swapped in. Videos that came from the Photos library are
+still there at full size; videos that came from anywhere else exist from then on at 1080p.
+That is the trade the user asked for, and it's made visibly, behind a confirmation that says so.
+
 ---
 
 ## Planned — decided, not yet built

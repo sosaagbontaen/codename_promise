@@ -208,6 +208,24 @@ public struct MediaFileStore: Sendable {
         return AdoptedFile(id: id, relativePath: relativePath, sizeBytes: data.count)
     }
 
+    /// Puts `replacement` where the bytes at `relativePath` are, in one step, and returns the
+    /// new size.
+    ///
+    /// For a video re-saved smaller (ADR-026). The path doesn't change, so no record does:
+    /// whatever pointed at the old bytes points at the new ones. The swap is the file
+    /// system's own replace, so a crash leaves the old file or the new one, never neither;
+    /// until it succeeds the original is untouched, and on failure `replacement` is left for
+    /// the caller to clean up.
+    @discardableResult
+    public func replace(_ relativePath: String, with replacement: URL) throws -> Int {
+        let original = url(for: relativePath)
+        guard fileManager.fileExists(atPath: original.path) else {
+            throw CocoaError(.fileNoSuchFile, userInfo: [NSFilePathErrorKey: original.path])
+        }
+        _ = try fileManager.replaceItemAt(original, withItemAt: replacement)
+        return sizeBytes(of: relativePath) ?? 0
+    }
+
     // MARK: - Deleting
 
     /// Removes bytes for the given relative paths, and prunes now-empty item directories.

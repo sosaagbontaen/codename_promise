@@ -45,7 +45,7 @@ struct SettingsView: View {
 
     /// One page per setting.
     enum Page: Hashable {
-        case look, backup, mac, names, sync, reminders, export, help, trash, photos
+        case look, backup, mac, names, sync, reminders, export, help, trash, photos, storage
     }
 
     var body: some View {
@@ -62,6 +62,7 @@ struct SettingsView: View {
                     row(.export, "Import and export", "arrow.up.arrow.down", Brand.Mode.extra, nil)
                     row(.photos, "Fill in from Photos", "photo.on.rectangle.angled", Brand.Mode.photo, nil)
                     row(.trash, "Recently Deleted", "trash.fill", Color(uiColor: .systemGray), trashStatus)
+                    row(.storage, "Storage", "internaldrive.fill", Color(uiColor: .systemIndigo), storageStatus)
                 }
                 Section("Connections") {
                     row(.mac, "Your Mac", "laptopcomputer", Brand.violet,
@@ -115,6 +116,7 @@ struct SettingsView: View {
         .task {
             await services.reminders.refreshAuthorization()
             trashCount = (try? services.store?.trashedCount()) ?? 0
+            await services.storage?.measure()
             serverURL = AppServices.backendSettings.overrideValue
                 ?? AppServices.backendSettings.bundled ?? ""
             if coordinator == nil, let service = services.connectionService {
@@ -125,6 +127,11 @@ struct SettingsView: View {
     }
 
     // MARK: - Home
+
+    private var storageStatus: String? {
+        guard let usage = services.storage?.usage else { return nil }
+        return StorageCoordinator.size(usage.total)
+    }
 
     private var trashStatus: String? {
         trashCount == 0 ? nil : "\(trashCount) \(trashCount == 1 ? "entry" : "entries"), kept for 30 days"
@@ -220,6 +227,10 @@ struct SettingsView: View {
                     .scrollContentBackground(.hidden)
                     .background(Brand.ground)
             }
+        case .storage:
+            if let storage = services.storage {
+                StorageView(storage: storage)
+            }
         case .names:
             if let store = services.store {
                 NameCorrectionsView(store: store)
@@ -248,6 +259,7 @@ struct SettingsView: View {
         case .help: "Help and feedback"
         case .trash: "Recently Deleted"
         case .photos: "Fill in from Photos"
+        case .storage: "Storage"
         }
     }
 
@@ -317,7 +329,7 @@ struct SettingsView: View {
         case .mac:
             MacInboxSection()
 
-        case .names, .trash, .photos:
+        case .names, .trash, .photos, .storage:
             EmptyView()
 
         case .sync:

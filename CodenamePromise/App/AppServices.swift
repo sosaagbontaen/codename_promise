@@ -28,6 +28,8 @@ final class AppServices {
         let photoBackfill: PhotoBackfillCoordinator
         /// Search, when its index could be opened. The journal works the same without it.
         let search: SearchCoordinator?
+        /// How much room the journal takes, and giving some back. See ADR-026.
+        let storage: StorageCoordinator
         let connection: any NotionConnectionService
         /// Kept so Settings can test the connection without rebuilding one.
         let client: APIClient
@@ -146,6 +148,7 @@ final class AppServices {
                     search: (try? SearchIndex.makeDefault()).map {
                         SearchCoordinator(index: $0, store: store, fileStore: files)
                     },
+                    storage: StorageCoordinator(store: store, fileStore: files),
                     connection: HTTPNotionConnectionService(client: client),
                     client: client
                 )
@@ -178,6 +181,7 @@ final class AppServices {
     var journalImport: JournalImportCoordinator? { ready?.journalImport }
     var photoBackfill: PhotoBackfillCoordinator? { ready?.photoBackfill }
     var search: SearchCoordinator? { ready?.search }
+    var storage: StorageCoordinator? { ready?.storage }
 
     /// The model container, for work done on a context of its own off the main actor.
     private var container: ModelContainer? { ready?.store.context.container }
@@ -187,6 +191,8 @@ final class AppServices {
         ThumbnailWarmer.warm(container: container, files: files)
         // Search catches up on whatever changed, and goes on reading photos it hasn't yet.
         ready?.search?.refresh()
+        // New videos re-saved smaller, once a whole-journal run has been asked for.
+        ready?.storage.shrinkNewVideos()
     }
     var apiClient: APIClient? { ready?.client }
 
