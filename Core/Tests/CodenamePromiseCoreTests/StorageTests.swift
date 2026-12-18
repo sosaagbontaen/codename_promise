@@ -145,3 +145,40 @@ struct StorageTests {
         #expect(!ledger.isChecked("media/b/original.mov", bytes: 60))
     }
 }
+
+@Suite("Video census")
+struct VideoCensusTests {
+    @Test func groupsBySizeOnScreen() {
+        var census = VideoCensus()
+        census.add(.init(bytes: 400_000_000, seconds: 60, longestSide: 3840, bitrate: 50_000_000, hasAudio: true), bytes: 400_000_000)
+        census.add(.init(bytes: 60_000_000, seconds: 60, longestSide: 1920, bitrate: 8_000_000, hasAudio: true), bytes: 60_000_000)
+        census.add(.init(bytes: 10_000_000, seconds: 30, longestSide: 1280, bitrate: 2_500_000, hasAudio: true), bytes: 10_000_000)
+        census.add(nil, bytes: 5_000_000)
+        #expect(census.larger == .init(count: 1, bytes: 400_000_000))
+        #expect(census.fullHD == .init(count: 1, bytes: 60_000_000))
+        #expect(census.smaller == .init(count: 1, bytes: 10_000_000))
+        #expect(census.unreadable == .init(count: 1, bytes: 5_000_000))
+        #expect(census.count == 4)
+        #expect(census.seconds == 150)
+    }
+
+    @Test func the720EstimateNeverGrowsAVideo() {
+        var census = VideoCensus()
+        // Already smaller than 720p would make it: counted as it is.
+        census.add(.init(bytes: 1_000_000, seconds: 10, longestSide: 1280, bitrate: 800_000, hasAudio: true), bytes: 1_000_000)
+        census.add(.init(bytes: 60_000_000, seconds: 60, longestSide: 1920, bitrate: 8_000_000, hasAudio: true), bytes: 60_000_000)
+        #expect(census.bytesAt720 == 1_000_000 + 60 * VideoCensus.bytesPerSecondAt720)
+    }
+
+    @Test func averageBitrateIgnoresUnreadable() {
+        var census = VideoCensus()
+        census.add(.init(bytes: 10_000_000, seconds: 10, longestSide: 1920, bitrate: 8_000_000, hasAudio: true), bytes: 10_000_000)
+        census.add(nil, bytes: 999_000_000)
+        #expect(census.averageBitrate == 8_000_000)
+    }
+
+    @Test func shrinkNeedsRoomForTheCopyAndAMargin() {
+        #expect(!ShrinkSpace.enough(available: 2_400_000_000, forOriginalOf: 500_000_000))
+        #expect(ShrinkSpace.enough(available: 2_500_000_000, forOriginalOf: 500_000_000))
+    }
+}

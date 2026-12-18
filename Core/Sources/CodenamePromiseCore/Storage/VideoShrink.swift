@@ -90,3 +90,68 @@ public final class VideoShrinkLedger: @unchecked Sendable {
         (defaults.dictionary(forKey: key) as? [String: Int]) ?? [:]
     }
 }
+
+/// What a journal's videos are, grouped by size on screen, so the room they take can be
+/// explained rather than guessed at. Read-only: it changes no video.
+public struct VideoCensus: Sendable, Equatable {
+    public struct Group: Sendable, Equatable {
+        public var count = 0
+        public var bytes = 0
+        public init(count: Int = 0, bytes: Int = 0) {
+            self.count = count
+            self.bytes = bytes
+        }
+    }
+
+    /// Longer side over 1920: 4K and the like. These are what the 1080p shrink is for.
+    public var larger = Group()
+    /// 1080p: what iPhone records by default, and what the shrink saves to.
+    public var fullHD = Group()
+    /// Smaller than 1080p.
+    public var smaller = Group()
+    /// Couldn't be read: not downloaded yet, or damaged.
+    public var unreadable = Group()
+    /// Total length of the videos that could be read.
+    public var seconds: Double = 0
+    /// What the readable ones would take at 720p HEVC, never more than they take now.
+    public var bytesAt720 = 0
+
+    /// About what 720p HEVC with sound comes out at, in bytes per second (4.2 Mbps).
+    public static let bytesPerSecondAt720 = 525_000
+
+    public init() {}
+
+    public var count: Int { larger.count + fullHD.count + smaller.count + unreadable.count }
+    public var readableBytes: Int { larger.bytes + fullHD.bytes + smaller.bytes }
+
+    /// Average bits per second across the readable videos.
+    public var averageBitrate: Int {
+        seconds > 0 ? Int(Double(readableBytes) * 8 / seconds) : 0
+    }
+
+    public mutating func add(_ video: VideoShrink.Facts?, bytes: Int) {
+        guard let video, video.hasVideo, video.seconds > 0 else {
+            unreadable.count += 1
+            unreadable.bytes += bytes
+            return
+        }
+        switch video.longestSide {
+        case (VideoShrink.longestSide + 1)...: larger.count += 1; larger.bytes += video.bytes
+        case 1800...VideoShrink.longestSide: fullHD.count += 1; fullHD.bytes += video.bytes
+        default: smaller.count += 1; smaller.bytes += video.bytes
+        }
+        seconds += video.seconds
+        bytesAt720 += min(video.bytes, Int(video.seconds * Double(Self.bytesPerSecondAt720)))
+    }
+}
+
+/// Whether there's room to write a re-saved copy before the original is let go.
+public enum ShrinkSpace {
+    /// Kept free beyond the copy itself, so a shrink never fills the phone.
+    public static let margin = 2_000_000_000
+
+    /// The copy is never larger than the original, so the original's size bounds it.
+    public static func enough(available: Int, forOriginalOf bytes: Int) -> Bool {
+        available >= bytes + margin
+    }
+}

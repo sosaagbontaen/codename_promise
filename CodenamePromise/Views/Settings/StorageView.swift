@@ -1,3 +1,4 @@
+import CodenamePromiseCore
 import SwiftUI
 
 /// What the journal takes on this iPhone, as one bar, and the two ways to give some back.
@@ -31,6 +32,8 @@ struct StorageView: View {
 
             videosSection
 
+            censusSection
+
             if let usage = storage.usage, usage.importCopies > 0 || storage.cleaning != .idle {
                 importCopiesSection(usage)
             }
@@ -39,7 +42,10 @@ struct StorageView: View {
         .background(Brand.ground)
         .navigationTitle("Storage")
         .navigationBarTitleDisplayMode(.inline)
-        .task { await storage.measure() }
+        .task {
+            await storage.measure()
+            storage.takeCensus()
+        }
     }
 
     // MARK: - Summary
@@ -123,7 +129,7 @@ struct StorageView: View {
                         Label("Shrink \(storage.videosToCheck.formatted()) \(storage.videosToCheck == 1 ? "video" : "videos")",
                               systemImage: "arrow.down.right.and.arrow.up.left")
                     }
-                    .disabled(storage.isWorking)
+                    .disabled(storage.isWorking || storage.importCopiesInTheWay)
                     .confirmationDialog("Shrink your videos?", isPresented: $confirmingShrink, titleVisibility: .visible) {
                         Button("Shrink videos") { Task { await storage.shrinkAll() } }
                     } message: {
@@ -142,18 +148,19 @@ struct StorageView: View {
                         .foregroundStyle(Brand.muted)
                 }
                 Button("Stop", role: .destructive) { storage.stop() }
-            case .finished(let shrunk, let freed, let interrupted):
-                Label(shrunk == 0 ? (interrupted ? "Couldn\u{2019}t shrink videos just now" : "Nothing needed shrinking")
+            case .finished(let shrunk, let freed, let stopped):
+                Label(shrunk == 0 ? (stopped == nil ? "Nothing needed shrinking" : "Paused before any video was shrunk")
                       : "Freed \(StorageCoordinator.size(freed)) from \(shrunk.formatted()) \(shrunk == 1 ? "video" : "videos")",
-                      systemImage: interrupted ? "pause.circle.fill" : "checkmark.circle.fill")
-                    .foregroundStyle(interrupted ? Brand.waiting : Brand.reached)
-                if interrupted {
-                    Text("It paused when videos couldn\u{2019}t be saved again, which happens when iPhone stops it in the background. Every video is as it was. Tap below with DumpNotes open to carry on.")
+                      systemImage: stopped == nil ? "checkmark.circle.fill" : "pause.circle.fill")
+                    .foregroundStyle(stopped == nil ? Brand.reached : Brand.waiting)
+                if let why = pauseReason(stopped) {
+                    Text(why)
                         .font(Type.caption(13))
                         .foregroundStyle(Brand.muted)
                 }
                 if storage.videosToCheck > 0 {
                     Button("Shrink the rest (\(storage.videosToCheck.formatted()))") { Task { await storage.shrinkAll() } }
+                        .disabled(storage.isWorking || storage.importCopiesInTheWay)
                 }
             }
         } header: {
@@ -163,9 +170,84 @@ struct StorageView: View {
             case .running:
                 Text("Keep DumpNotes open and your iPhone plugged in. It can take an hour or more, and the screen stays on until it\u{2019}s done.")
             default:
-                Text("Videos were kept exactly as your camera recorded them, often in 4K. Saving them at 1080p, the size iPhone records by default, often frees most of their space. New videos are shrunk as they arrive once you've done this.")
+                if storage.importCopiesInTheWay && storage.videosToCheck > 0 {
+                    Text("Remove import copies first. While they\u{2019}re there, a shrunk video shares nothing with them, so it adds space instead of freeing it.")
+                } else if storage.videosToCheck == 0 {
+                    Text("Every video has been checked. Videos already at 1080p were left as they are, since saving them again at the same size frees almost nothing. New videos are shrunk as they arrive.")
+                } else {
+                    Text("Videos were kept exactly as your camera recorded them, some in 4K. Saving those at 1080p, the size iPhone records by default, frees most of their space. Videos already at 1080p are left as they are.")
+                }
             }
         }
+    }
+
+    private func pauseReason(_ stop: StorageCoordinator.Stop?) -> String? {
+        switch stop {
+        case nil: nil
+        case .asked: "Stopped. Every video not yet shrunk is as it was."
+        case .failures: "It paused when videos couldn\u{2019}t be saved again, which happens when iPhone stops it in the background. Every video is as it was. Tap below with DumpNotes open to carry on."
+        case .lowSpace: "It paused because your iPhone is low on space. Each smaller copy is saved before the original goes, which needs room for both. Free up some space and tap below to carry on."
+        }
+    }
+
+    // MARK: - What's in the videos
+
+    @ViewBuilder
+    private var censusSection: some View {
+        if let census = storage.census, census.count > 0 {
+            Section {
+                censusRow("Larger than 1080p", detail: "4K and the like", census.larger)
+                censusRow("1080p", detail: "What iPhone records by default", census.fullHD)
+                censusRow("Smaller than 1080p", detail: nil, census.smaller)
+                censusRow("Couldn\u{2019}t be read", detail: nil, census.unreadable)
+            } header: {
+                Text("What\u{2019}s in your videos")
+            } footer: {
+                Text("\(hours(census.seconds)) of video in all, at about \(mbps(census.averageBitrate)) on average. At 720p, they\u{2019}d take about \(StorageCoordinator.size(census.bytesAt720)) instead of \(StorageCoordinator.size(census.readableBytes)).")
+            }
+        } else if let read = storage.censusRead {
+            Section {
+                VStack(alignment: .leading, spacing: 8) {
+                    ProgressView(value: Double(read.done), total: Double(max(read.of, 1)))
+                    Text("Reading \(read.done.formatted()) of \(read.of.formatted()) videos")
+                        .font(Type.caption(13))
+                        .monospacedDigit()
+                        .foregroundStyle(Brand.muted)
+                }
+            } header: {
+                Text("What\u{2019}s in your videos")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func censusRow(_ label: String, detail: String?, _ group: VideoCensus.Group) -> some View {
+        if group.count > 0 {
+            HStack {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(label).font(Type.label(15, .medium)).foregroundStyle(Brand.ink)
+                    Text([count(group.count, "video"), detail].compactMap { $0 }.joined(separator: " \u{00B7} "))
+                        .font(Type.caption(12))
+                        .foregroundStyle(Brand.muted)
+                }
+                Spacer()
+                Text(StorageCoordinator.size(group.bytes))
+                    .font(Type.label(15, .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(Brand.muted)
+            }
+        }
+    }
+
+    private func hours(_ seconds: Double) -> String {
+        let formatter = DateComponentsFormatter()
+        formatter.allowedUnits = seconds >= 3600 ? [.hour, .minute] : seconds >= 60 ? [.minute] : [.second]
+        formatter.unitsStyle = .full
+        return formatter.string(from: seconds) ?? ""
+    }
+
+    private func mbps(_ bitrate: Int) -> String {
+        "\((Double(bitrate) / 1_000_000).formatted(.number.precision(.fractionLength(1)))) Mbps"
     }
 
     // MARK: - Import copies

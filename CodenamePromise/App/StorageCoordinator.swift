@@ -39,12 +39,21 @@ final class StorageCoordinator {
     enum Shrinking: Equatable {
         case idle
         case running(done: Int, of: Int, freed: Int)
-        /// `interrupted` when it stopped on videos that couldn't be saved again, which is
-        /// what happens when iOS pauses the encoder; those are tried again next time.
-        case finished(shrunk: Int, freed: Int, interrupted: Bool)
+        /// `stopped` says why it ended before every video was looked at; the ones left are
+        /// tried again next time.
+        case finished(shrunk: Int, freed: Int, stopped: Stop?)
     }
 
-    private enum Outcome { case saved(Int), kept, failed }
+    enum Stop: Equatable {
+        /// Tapped Stop.
+        case asked
+        /// Videos couldn't be saved again, which is what happens when iOS pauses the encoder.
+        case failures
+        /// The phone ran short of free space for the next copy.
+        case lowSpace
+    }
+
+    private enum Outcome { case saved(Int), kept, failed, lowSpace }
 
     enum Cleaning: Equatable {
         case idle
@@ -58,6 +67,11 @@ final class StorageCoordinator {
     /// Videos not looked at yet, and how much room they take.
     private(set) var videosToCheck = 0
     private(set) var bytesToCheck = 0
+    /// What the journal's videos are, read when the Storage page opens.
+    private(set) var census: VideoCensus?
+    /// Progress through reading them, while it runs.
+    private(set) var censusRead: (done: Int, of: Int)?
+    private var censusTask: Task<Void, Never>?
 
     private let store: DraftStore
     private let fileStore: MediaFileStore
@@ -77,6 +91,10 @@ final class StorageCoordinator {
         self.store = store
         self.fileStore = fileStore
     }
+
+    /// Shrinking while the import folder still holds copies of the journal's videos frees
+    /// nothing: the two share their bytes, so the new copy only adds to them (ADR-026).
+    var importCopiesInTheWay: Bool { (usage?.importCopies ?? 0) > 0 }
 
     var isWorking: Bool {
         if case .running = shrinking { return true }
@@ -163,6 +181,8 @@ final class StorageCoordinator {
     /// The whole journal's videos, as one job with its progress on the Lock Screen.
     func shrinkAll() async {
         guard !isWorking else { return }
+        await measure()
+        guard !importCopiesInTheWay else { return }
         autoTask?.cancel()
         await autoTask?.value
         stopRequested = false
@@ -171,10 +191,12 @@ final class StorageCoordinator {
         var freed = 0
         var shrunk = 0
         var failedInARow = 0
+        var stop: Stop?
         shrinking = .running(done: 0, of: pending.count, freed: 0)
         await BackgroundWork.run(title: "Making room") { report in
             for (index, video) in pending.enumerated() {
-                if stopRequested || failedInARow >= 3 { break }
+                if stopRequested { stop = .asked; break }
+                if failedInARow >= 3 { stop = .failures; break }
                 report(index, max(pending.count, 1), "\(index) of \(pending.count) videos, \(Self.size(freed)) freed")
                 switch await shrink(video) {
                 case .saved(let saved):
@@ -183,13 +205,17 @@ final class StorageCoordinator {
                     failedInARow = 0
                 case .kept: failedInARow = 0
                 case .failed: failedInARow += 1
+                case .lowSpace: stop = .lowSpace
                 }
+                if stop == .lowSpace { break }
                 shrinking = .running(done: index + 1, of: pending.count, freed: freed)
             }
         }
-        shrinking = .finished(shrunk: shrunk, freed: freed, interrupted: failedInARow >= 3)
-        Haptics.landed()
+        shrinking = .finished(shrunk: shrunk, freed: freed, stopped: stop)
+        if stop == nil { Haptics.landed() } else { Haptics.failed() }
         await measure()
+        census = nil
+        takeCensus()
     }
 
     func stop() { stopRequested = true }
@@ -197,15 +223,18 @@ final class StorageCoordinator {
     /// New videos, quietly, once a whole-journal run has been done. Called when the app
     /// becomes active; one pass at a time, and none while the phone is short of power or hot.
     func shrinkNewVideos() {
-        guard shrinksNewVideos, autoTask == nil, !isWorking else { return }
+        guard shrinksNewVideos, autoTask == nil, !isWorking, !importCopiesInTheWay else { return }
         guard !ProcessInfo.processInfo.isLowPowerModeEnabled else { return }
         autoTask = Task { [weak self] in
             guard let self else { return }
+            defer { autoTask = nil }
             for video in pendingVideos() {
                 if Task.isCancelled || ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue { break }
-                if case .failed = await shrink(video) { break }
+                switch await shrink(video) {
+                case .failed, .lowSpace: return
+                case .saved, .kept: continue
+                }
             }
-            autoTask = nil
         }
     }
 
@@ -222,6 +251,12 @@ final class StorageCoordinator {
         guard VideoShrink.worthTrying(original) else {
             ledger.markChecked(path, bytes: originalBytes)
             return .kept
+        }
+
+        // The copy is written before the original goes, so there must be room for both.
+        guard ShrinkSpace.enough(available: Self.availableSpace(), forOriginalOf: originalBytes) else {
+            log.info("paused: not enough free space for \(path, privacy: .public)")
+            return .lowSpace
         }
 
         let type: AVFileType = source.pathExtension.lowercased() == "mov" ? .mov : .mp4
@@ -253,6 +288,38 @@ final class StorageCoordinator {
         } catch {
             log.error("replace failed for \(path, privacy: .public): \(error.localizedDescription)")
             return .failed
+        }
+    }
+
+    nonisolated private static func availableSpace() -> Int {
+        let values = try? FileManager.default.temporaryDirectory
+            .resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        return Int(values?.volumeAvailableCapacityForImportantUsage ?? 0)
+    }
+
+    // MARK: - Census
+
+    /// Reads every video's size on screen and length, without changing any, so the Storage
+    /// page can say what the room goes on. Once per launch, or after a shrink.
+    func takeCensus() {
+        guard census == nil, censusTask == nil else { return }
+        let roots = mediaRoots
+        censusTask = Task { [weak self] in
+            let videos = await Task.detached(priority: .utility) {
+                roots.flatMap { Self.files(in: $0) }.filter {
+                    ["mov", "mp4", "m4v"].contains($0.0.pathExtension.lowercased())
+                }
+            }.value
+            var census = VideoCensus()
+            self?.censusRead = (0, videos.count)
+            for (index, (url, bytes)) in videos.enumerated() {
+                if Task.isCancelled { break }
+                census.add(await Self.facts(of: url, bytes: bytes), bytes: bytes)
+                if index % 20 == 0 { self?.censusRead = (index, videos.count) }
+            }
+            self?.census = census
+            self?.censusRead = nil
+            self?.censusTask = nil
         }
     }
 
