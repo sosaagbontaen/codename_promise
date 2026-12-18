@@ -32,6 +32,7 @@ struct CodenamePromiseApp: App {
                 services.flushOnBackground()
             case .background:
                 services.flushEnteringBackground()
+                services.storage?.leftApp()
             case .active:
                 services.storage?.shrinkNewVideos()
                 // Connectivity may have returned while we were away.

@@ -189,11 +189,17 @@ final class StorageCoordinator {
 
     /// The whole journal's videos, as one job with its progress on the Lock Screen.
     func shrinkAll() async {
+        // Shown at once and claimed at once: a second tap while this gets ready can't start a
+        // second run over the same files.
         guard !isWorking else { return }
-        await measure()
-        guard !importCopiesInTheWay else { return }
+        shrinking = .running(done: 0, of: 0, freed: 0)
         autoTask?.cancel()
         await autoTask?.value
+        await measure()
+        guard !importCopiesInTheWay else {
+            shrinking = .idle
+            return
+        }
         Self.sweepLeftovers()
         stopRequested = false
         shrinksNewVideos = true
@@ -229,6 +235,12 @@ final class StorageCoordinator {
     }
 
     func stop() { stopRequested = true }
+
+    /// The automatic pass runs only while the app is open. In the background iOS can stop
+    /// feeding the encoder, which stalled a pass that a tapped Shrink then waited on.
+    func leftApp() {
+        autoTask?.cancel()
+    }
 
     /// New videos, quietly, once a whole-journal run has been done. Called when the app
     /// becomes active; one pass at a time, and none while the phone is short of power or hot.
@@ -538,7 +550,57 @@ private final class ShrinkJob: @unchecked Sendable {
         self.pairs = pairs
     }
 
+    private let lock = NSLock()
+    private var finish: (@Sendable (Bool) -> Void)?
+    /// Samples written so far, which the watchdog reads to tell a slow encode from a stuck one.
+    private var written = 0
+    private var watchdog: DispatchSourceTimer?
+
+    private func wrote() {
+        lock.lock()
+        written += 1
+        lock.unlock()
+    }
+
+    /// Ends the job if no sample has gone in for a minute. In the background iOS can stop
+    /// feeding the encoder without failing it, and the writer then simply never asks again.
+    private func watch() {
+        let timer = DispatchSource.makeTimerSource(queue: .global())
+        var seen = -1
+        var stillFor = 0
+        timer.schedule(deadline: .now() + 15, repeating: 15)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            lock.lock()
+            let now = written
+            lock.unlock()
+            if now == seen { stillFor += 15 } else { stillFor = 0; seen = now }
+            if stillFor >= 60 {
+                log.info("re-save made no progress for a minute; stopping it")
+                cancel()
+            }
+        }
+        watchdog = timer
+        timer.resume()
+    }
+
+    /// Calls the finish handler once, from whichever of completion and cancellation is first.
+    private func end(_ success: Bool) {
+        lock.lock()
+        let finish = self.finish
+        self.finish = nil
+        let watchdog = self.watchdog
+        self.watchdog = nil
+        lock.unlock()
+        watchdog?.cancel()
+        finish?(success)
+    }
+
     func run(_ finish: @escaping @Sendable (Bool) -> Void) {
+        lock.lock()
+        self.finish = finish
+        lock.unlock()
+        let finish: @Sendable (Bool) -> Void = { [self] in end($0) }
         guard writer.startWriting(), reader.startReading() else {
             reader.cancelReading()
             writer.cancelWriting()
@@ -546,6 +608,7 @@ private final class ShrinkJob: @unchecked Sendable {
             return
         }
         writer.startSession(atSourceTime: .zero)
+        watch()
         let group = DispatchGroup()
         for (index, (output, input)) in pairs.enumerated() {
             group.enter()
@@ -554,7 +617,10 @@ private final class ShrinkJob: @unchecked Sendable {
             input.requestMediaDataWhenReady(on: queue) {
                 guard !done else { return }
                 while input.isReadyForMoreMediaData {
-                    if let sample = output.copyNextSampleBuffer(), input.append(sample) { continue }
+                    if let sample = output.copyNextSampleBuffer(), input.append(sample) {
+                        self.wrote()
+                        continue
+                    }
                     // Out of samples, or the writer refused one: either way this track is done.
                     done = true
                     input.markAsFinished()
@@ -574,8 +640,11 @@ private final class ShrinkJob: @unchecked Sendable {
         }
     }
 
+    /// Ends the job now. A stalled writer never asks for more data, so the tracks would never
+    /// report finishing; the caller is told at once instead of at the time limit.
     func cancel() {
         reader.cancelReading()
         writer.cancelWriting()
+        end(false)
     }
 }

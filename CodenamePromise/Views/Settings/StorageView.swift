@@ -142,7 +142,7 @@ struct StorageView: View {
             case .running(let done, let total, let freed):
                 VStack(alignment: .leading, spacing: 8) {
                     ProgressView(value: Double(done), total: Double(max(total, 1)))
-                    Text("\(done.formatted()) of \(total.formatted()) videos \u{00B7} \(StorageCoordinator.size(freed)) freed")
+                    Text(total == 0 ? "Getting ready\u{2026}" : "\(done.formatted()) of \(total.formatted()) videos \u{00B7} \(StorageCoordinator.size(freed)) freed")
                         .font(Type.caption(13))
                         .monospacedDigit()
                         .foregroundStyle(Brand.muted)
