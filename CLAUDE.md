@@ -125,9 +125,9 @@ set-backed; raw array order is incidental. (ADR-011)
 `SyncState.attemptId`, which is stable across retries of the same content. A retry after a
 lost response must replay, not re-write. (ADR-003)
 
-**Videos are re-saved at 1080p, photos never are.** A video's bytes may be replaced at the
+**Videos are re-saved at 1080p and 5 Mbps, photos never are.** A video's bytes may be replaced at the
 same path by `StorageCoordinator`, only after `VideoShrink.acceptable` passes. Don't extend this
-to photos or recordings without a new decision, and don't skip the check. (ADR-026)
+to photos or recordings without a new decision, and don't skip the check. (ADR-027)
 
 **Schema changes:** never edit a shipped `VersionedSchema`. Add a new one, give every new
 attribute a default, and add a migration stage even if lightweight. No unique constraints —

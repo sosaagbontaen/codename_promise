@@ -5,10 +5,11 @@ import Observation
 import OSLog
 import SwiftData
 import UIKit
+import VideoToolbox
 
 private let log = Logger(subsystem: "com.codenamepromise.journal", category: "storage")
 
-/// How much room the journal takes, and the two ways to give some back (ADR-026).
+/// How much room the journal takes, and the two ways to give some back (ADR-027).
 ///
 /// Videos were kept exactly as the camera wrote them, which on one phone came to 63 GB of the
 /// app's 90. They're re-saved at 1080p HEVC, one at a time, each original replaced only
@@ -93,8 +94,16 @@ final class StorageCoordinator {
     }
 
     /// Shrinking while the import folder still holds copies of the journal's videos frees
-    /// nothing: the two share their bytes, so the new copy only adds to them (ADR-026).
-    var importCopiesInTheWay: Bool { (usage?.importCopies ?? 0) > 0 }
+    /// nothing: the two share their bytes, so the new copy only adds to them (ADR-027).
+    ///
+    /// Files a cleanup found no copy of share nothing with the journal, so they don't count;
+    /// nor does a scrap under 50 MB, which can't matter either way.
+    var importCopiesInTheWay: Bool {
+        let unmatched = UserDefaults.standard.integer(forKey: Self.unmatchedKey)
+        return (usage?.importCopies ?? 0) > unmatched + 50_000_000
+    }
+    nonisolated private static let unmatchedKey = "storage.importUnmatchedBytes"
+
 
     var isWorking: Bool {
         if case .running = shrinking { return true }
@@ -185,6 +194,7 @@ final class StorageCoordinator {
         guard !importCopiesInTheWay else { return }
         autoTask?.cancel()
         await autoTask?.value
+        Self.sweepLeftovers()
         stopRequested = false
         shrinksNewVideos = true
         let pending = pendingVideos()
@@ -228,6 +238,7 @@ final class StorageCoordinator {
         autoTask = Task { [weak self] in
             guard let self else { return }
             defer { autoTask = nil }
+            Self.sweepLeftovers()
             for video in pendingVideos() {
                 if Task.isCancelled || ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue { break }
                 switch await shrink(video) {
@@ -291,6 +302,15 @@ final class StorageCoordinator {
         }
     }
 
+    /// Copies a run never finished, from a crash or a stalled encode, so they can't pile up.
+    nonisolated private static func sweepLeftovers() {
+        let tmp = FileManager.default.temporaryDirectory
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: tmp.path)) ?? []
+        for name in names where name.hasPrefix("shrink-") {
+            try? FileManager.default.removeItem(at: tmp.appendingPathComponent(name))
+        }
+    }
+
     nonisolated private static func availableSpace() -> Int {
         let values = try? FileManager.default.temporaryDirectory
             .resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
@@ -339,25 +359,108 @@ final class StorageCoordinator {
                                  bitrate: rate, hasVideo: videoTrack != nil, hasAudio: !audio.isEmpty)
     }
 
-    /// 1080p HEVC through AVFoundation's own export, which keeps HDR, orientation, every
-    /// audio track and the video's date and place, none of which a hand-built encode does.
+    /// HEVC at no more than 1080p and `VideoShrink.targetBitrate`, read and written frame by
+    /// frame. Apple's export presets choose their own bitrate and leave a typical 1080p video
+    /// larger than it was, so the encoder is set directly (ADR-027).
+    ///
+    /// Sound is copied as it is, without re-encoding. Orientation, the recording date and
+    /// place come across, and HDR (HLG or PQ) stays HDR in 10-bit.
     nonisolated private static func export(_ source: URL, to output: URL, as type: AVFileType, seconds: Double) async -> Bool {
         let asset = AVURLAsset(url: source)
-        let preset = AVAssetExportPresetHEVC1920x1080
-        guard await AVAssetExportSession.compatibility(ofExportPreset: preset, with: asset, outputFileType: type),
-              let session = AVAssetExportSession(asset: asset, presetName: preset)
+        guard let videoTrack = try? await asset.loadTracks(withMediaType: .video).first,
+              let natural = try? await videoTrack.load(.naturalSize),
+              let transform = try? await videoTrack.load(.preferredTransform),
+              let format = try? await videoTrack.load(.formatDescriptions).first
         else { return false }
-        session.outputURL = output
-        session.outputFileType = type
-        session.shouldOptimizeForNetworkUse = true
-        session.metadata = await keptMetadata(of: asset)
-        nonisolated(unsafe) let exporting = session
-        // Encoding takes about as long as the video plays; well past that, it's stuck.
-        let done: Bool = await withTimeLimit(seconds: max(300, seconds * 6), onTimeout: false) { finish in
-            exporting.exportAsynchronously { finish(true) }
-            return { exporting.cancelExport() }
+        let frameRate = (try? await videoTrack.load(.nominalFrameRate)) ?? 30
+        let audioTracks = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
+        var audioFormats: [CMFormatDescription?] = []
+        for track in audioTracks {
+            audioFormats.append(try? await track.load(.formatDescriptions).first)
         }
-        return done && session.status == .completed
+        let metadata = await keptMetadata(of: asset)
+
+        let size = VideoShrink.outputSize(width: Int(abs(natural.width)), height: Int(abs(natural.height)))
+        let color = colorProperties(of: format)
+        let hdr = [kCVImageBufferTransferFunction_ITU_R_2100_HLG as String,
+                   kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String]
+            .contains(color[AVVideoTransferFunctionKey] ?? "")
+
+        let job: ShrinkJob
+        do {
+            let reader = try AVAssetReader(asset: asset)
+            let writer = try AVAssetWriter(outputURL: output, fileType: type)
+            writer.metadata = metadata
+            // Not optimized for streaming: the file is played from the phone, and the extra
+            // pass that rearranges it stalled finishing on the simulator, leaving a full-size
+            // temporary copy behind each time.
+
+            let videoOut = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: [
+                kCVPixelBufferPixelFormatTypeKey as String: hdr
+                    ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                    : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            ])
+            videoOut.alwaysCopiesSampleData = false
+            let videoIn = AVAssetWriterInput(mediaType: .video, outputSettings: [
+                AVVideoCodecKey: AVVideoCodecType.hevc,
+                AVVideoWidthKey: size.width,
+                AVVideoHeightKey: size.height,
+                AVVideoScalingModeKey: AVVideoScalingModeResizeAspect,
+                AVVideoColorPropertiesKey: color,
+                AVVideoCompressionPropertiesKey: [
+                    AVVideoAverageBitRateKey: VideoShrink.targetBitrate,
+                    AVVideoExpectedSourceFrameRateKey: Int(frameRate.rounded()),
+                    AVVideoProfileLevelKey: hdr
+                        ? kVTProfileLevel_HEVC_Main10_AutoLevel as String
+                        : kVTProfileLevel_HEVC_Main_AutoLevel as String,
+                ] as [String: Any],
+            ])
+            videoIn.transform = transform
+            videoIn.expectsMediaDataInRealTime = false
+            guard reader.canAdd(videoOut), writer.canAdd(videoIn) else { return false }
+            reader.add(videoOut)
+            writer.add(videoIn)
+            var pairs = [(videoOut as AVAssetReaderOutput, videoIn)]
+
+            for (track, hint) in zip(audioTracks, audioFormats) {
+                let out = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
+                out.alwaysCopiesSampleData = false
+                let input = AVAssetWriterInput(mediaType: .audio, outputSettings: nil, sourceFormatHint: hint)
+                input.expectsMediaDataInRealTime = false
+                // A sound track that can't be carried over makes the copy fail the check
+                // (it must keep its sound), so the original stays.
+                guard reader.canAdd(out), writer.canAdd(input) else { return false }
+                reader.add(out)
+                writer.add(input)
+                pairs.append((out, input))
+            }
+            job = ShrinkJob(reader: reader, writer: writer, pairs: pairs)
+        } catch {
+            return false
+        }
+
+        // Encoding runs at a few times playback speed; well past that, it's stuck. Stop, or the
+        // automatic pass being cancelled, ends it too rather than leaving it to the time limit.
+        return await withTaskCancellationHandler {
+            await withTimeLimit(seconds: max(300, seconds * 6), onTimeout: false) { finish in
+                job.run(finish)
+                return { job.cancel() }
+            }
+        } onCancel: {
+            job.cancel()
+        }
+    }
+
+    /// The source's colour, so the copy is tagged the same way. Rec. 709 where it isn't said.
+    nonisolated private static func colorProperties(of format: CMFormatDescription) -> [String: String] {
+        func value(_ key: CFString, _ fallback: CFString) -> String {
+            (CMFormatDescriptionGetExtension(format, extensionKey: key) as? String) ?? fallback as String
+        }
+        return [
+            AVVideoColorPrimariesKey: value(kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2),
+            AVVideoTransferFunctionKey: value(kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2),
+            AVVideoYCbCrMatrixKey: value(kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2),
+        ]
     }
 
     /// The video's own metadata, with its recording date made explicit.
@@ -405,6 +508,7 @@ final class StorageCoordinator {
                     progress.completedUnitCount = Int64(done)
                 }
                 let removed = ImportCopies.remove(found, under: documents)
+                UserDefaults.standard.set(found.unmatchedBytes, forKey: StorageCoordinator.unmatchedKey)
                 return (removed.files, removed.bytes, found.unmatched)
             }.value
             report(1, 1, "Done")
@@ -417,5 +521,61 @@ final class StorageCoordinator {
 
     static func size(_ bytes: Int) -> String {
         ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+    }
+}
+
+/// One re-save in flight: every track pumped from reader to writer on its own queue, and the
+/// file finished once they all are. Reader and writer aren't Sendable; they're only touched
+/// from here, one track per queue, which is how AVFoundation expects them used.
+private final class ShrinkJob: @unchecked Sendable {
+    private let reader: AVAssetReader
+    private let writer: AVAssetWriter
+    private let pairs: [(AVAssetReaderOutput, AVAssetWriterInput)]
+
+    init(reader: AVAssetReader, writer: AVAssetWriter, pairs: [(AVAssetReaderOutput, AVAssetWriterInput)]) {
+        self.reader = reader
+        self.writer = writer
+        self.pairs = pairs
+    }
+
+    func run(_ finish: @escaping @Sendable (Bool) -> Void) {
+        guard writer.startWriting(), reader.startReading() else {
+            reader.cancelReading()
+            writer.cancelWriting()
+            finish(false)
+            return
+        }
+        writer.startSession(atSourceTime: .zero)
+        let group = DispatchGroup()
+        for (index, (output, input)) in pairs.enumerated() {
+            group.enter()
+            let queue = DispatchQueue(label: "shrink.track.\(index)")
+            var done = false
+            input.requestMediaDataWhenReady(on: queue) {
+                guard !done else { return }
+                while input.isReadyForMoreMediaData {
+                    if let sample = output.copyNextSampleBuffer(), input.append(sample) { continue }
+                    // Out of samples, or the writer refused one: either way this track is done.
+                    done = true
+                    input.markAsFinished()
+                    group.leave()
+                    return
+                }
+            }
+        }
+        group.notify(queue: .global()) { [self] in
+            guard reader.status == .completed, writer.status == .writing else {
+                reader.cancelReading()
+                writer.cancelWriting()
+                finish(false)
+                return
+            }
+            writer.finishWriting { [self] in finish(writer.status == .completed) }
+        }
+    }
+
+    func cancel() {
+        reader.cancelReading()
+        writer.cancelWriting()
     }
 }

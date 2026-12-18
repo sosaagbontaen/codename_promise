@@ -28,7 +28,7 @@ final class AppServices {
         let photoBackfill: PhotoBackfillCoordinator
         /// Search, when its index could be opened. The journal works the same without it.
         let search: SearchCoordinator?
-        /// How much room the journal takes, and giving some back. See ADR-026.
+        /// How much room the journal takes, and giving some back. See ADR-027.
         let storage: StorageCoordinator
         let connection: any NotionConnectionService
         /// Kept so Settings can test the connection without rebuilding one.

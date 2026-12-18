@@ -5,7 +5,7 @@ import Foundation
 /// in over a cable and imported.
 ///
 /// Documents shows in Files and Finder so a journal export can be copied straight onto the
-/// phone (ADR-026). The import copies every file into the journal's own store, and nothing
+/// phone (ADR-027). The import copies every file into the journal's own store, and nothing
 /// ever removed the folder it came from, so a 27 GB journal took 27 GB twice.
 ///
 /// Removal is held to the strictest test available: a file goes only if a byte-for-byte

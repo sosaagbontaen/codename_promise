@@ -3,7 +3,7 @@ import Testing
 
 @testable import CodenamePromiseCore
 
-/// ADR-026. Every test here is about what must *not* be deleted or replaced: getting space
+/// ADR-027. Every test here is about what must *not* be deleted or replaced: getting space
 /// back is worth nothing if it costs one photo.
 @Suite("Storage: import copies and smaller videos")
 struct StorageTests {
@@ -114,7 +114,7 @@ struct StorageTests {
         #expect(VideoShrink.worthTrying(fourK))
         let heavy1080 = VideoShrink.Facts(bytes: 150_000_000, seconds: 60, longestSide: 1920, bitrate: 20_000_000, hasAudio: true)
         #expect(VideoShrink.worthTrying(heavy1080))
-        let efficient = VideoShrink.Facts(bytes: 60_000_000, seconds: 60, longestSide: 1920, bitrate: 8_000_000, hasAudio: true)
+        let efficient = VideoShrink.Facts(bytes: 60_000_000, seconds: 60, longestSide: 1920, bitrate: 5_500_000, hasAudio: true)
         #expect(!VideoShrink.worthTrying(efficient))
         let tiny = VideoShrink.Facts(bytes: 3_000_000, seconds: 2, longestSide: 3840, bitrate: 12_000_000, hasAudio: true)
         #expect(!VideoShrink.worthTrying(tiny))
@@ -162,12 +162,12 @@ struct VideoCensusTests {
         #expect(census.seconds == 150)
     }
 
-    @Test func the720EstimateNeverGrowsAVideo() {
+    @Test func theTargetEstimateNeverGrowsAVideo() {
         var census = VideoCensus()
-        // Already smaller than 720p would make it: counted as it is.
+        // Already smaller than the target would make it: counted as it is.
         census.add(.init(bytes: 1_000_000, seconds: 10, longestSide: 1280, bitrate: 800_000, hasAudio: true), bytes: 1_000_000)
         census.add(.init(bytes: 60_000_000, seconds: 60, longestSide: 1920, bitrate: 8_000_000, hasAudio: true), bytes: 60_000_000)
-        #expect(census.bytesAt720 == 1_000_000 + 60 * VideoCensus.bytesPerSecondAt720)
+        #expect(census.bytesAtTarget == 1_000_000 + 60 * VideoCensus.bytesPerSecondAtTarget)
     }
 
     @Test func averageBitrateIgnoresUnreadable() {
@@ -180,5 +180,35 @@ struct VideoCensusTests {
     @Test func shrinkNeedsRoomForTheCopyAndAMargin() {
         #expect(!ShrinkSpace.enough(available: 2_400_000_000, forOriginalOf: 500_000_000))
         #expect(ShrinkSpace.enough(available: 2_500_000_000, forOriginalOf: 500_000_000))
+    }
+}
+
+@Suite("Video shrink at 5 Mbps")
+struct VideoShrinkTargetTests {
+    @Test func aTypical1080pVideoIsNowWorthTrying() {
+        // What most of a real journal is: 1080p HEVC at about 8 Mbps.
+        let typical = VideoShrink.Facts(bytes: 68_000_000, seconds: 68, longestSide: 1920, bitrate: 7_900_000, hasAudio: true)
+        #expect(VideoShrink.worthTrying(typical))
+    }
+
+    @Test func oneAlreadyNearTheTargetIsLeftAlone() {
+        let near = VideoShrink.Facts(bytes: 60_000_000, seconds: 80, longestSide: 1920, bitrate: 6_000_000, hasAudio: true)
+        #expect(!VideoShrink.worthTrying(near))
+    }
+
+    @Test func outputKeepsTheShapeAndNeverUpscales() {
+        #expect(VideoShrink.outputSize(width: 3840, height: 2160) == (1920, 1080))
+        #expect(VideoShrink.outputSize(width: 1080, height: 1920) == (1080, 1920))
+        #expect(VideoShrink.outputSize(width: 1284, height: 2778) == (886, 1920))
+        #expect(VideoShrink.outputSize(width: 640, height: 480) == (640, 480))
+        let odd = VideoShrink.outputSize(width: 1001, height: 703)
+        #expect(odd.width % 2 == 0 && odd.height % 2 == 0)
+    }
+
+    @Test func theNewLedgerStartsEmptySoEveryVideoIsLookedAtAgain() {
+        let defaults = UserDefaults(suiteName: "ledger-v2-\(UUID())")!
+        defaults.set(["media/a/original.mov": 10], forKey: "storage.videosChecked")
+        let ledger = VideoShrinkLedger(defaults: defaults)
+        #expect(!ledger.isChecked("media/a/original.mov", bytes: 10))
     }
 }

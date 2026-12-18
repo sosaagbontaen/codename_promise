@@ -3,10 +3,11 @@ import Foundation
 /// When a video is worth re-saving smaller, and when the smaller one may take its place.
 ///
 /// Videos were kept exactly as the camera wrote them, and a phone's camera writes 4K at
-/// 40-60 Mbps: 1,259 videos came to 63 GB, most of what the app took. ADR-026 changes that
-/// to 1080p HEVC, what an iPhone records by default and what Fill in from Photos already
-/// stores. The encoding is AVFoundation's; these are the two decisions around it, here so
-/// they can be tested without an encoder.
+/// 40-60 Mbps: 1,259 videos came to 63 GB, most of what the app took. ADR-027 changes that
+/// to HEVC at no more than 1080p and about 5 Mbps. Most of a journal is already 1080p at
+/// around 8 Mbps, which Apple's 1080p export preset doesn't shrink (it made one 69 MB video
+/// 75 MB), so the bitrate is set directly. These are the decisions around the encoder, here
+/// so they can be tested without one.
 public enum VideoShrink {
     /// What's known about a video before or after re-saving it.
     public struct Facts: Sendable, Equatable {
@@ -31,9 +32,11 @@ public enum VideoShrink {
 
     /// The size it re-saves to, on its longer side.
     public static let longestSide = 1920
-    /// About what 1080p HEVC comes out at. A video already at or under it gains too little
-    /// for the quality a second encode costs.
-    public static let efficientBitrate = 10_000_000
+    /// The video bitrate it re-saves at. Side by side with the 8 Mbps original, faces and
+    /// fabric looked the same at normal size; 720p was visibly softer (ADR-027).
+    public static let targetBitrate = 5_000_000
+    /// A video already near the target gains too little for the quality a second encode costs.
+    public static let worthTryingAbove = 6_500_000
     /// Small files aren't worth the battery.
     public static let smallestWorthTrying = 8_000_000
     /// The smaller copy must be at most this share of the original, or the original stays.
@@ -42,7 +45,17 @@ public enum VideoShrink {
     /// Whether to try at all.
     public static func worthTrying(_ video: Facts) -> Bool {
         guard video.hasVideo, video.seconds > 0, video.bytes >= smallestWorthTrying else { return false }
-        return video.longestSide > longestSide || video.bitrate > efficientBitrate
+        return video.longestSide > longestSide || video.bitrate > worthTryingAbove
+    }
+
+    /// The size to encode at: the same shape, the longer side at most 1920, never larger than
+    /// it was, and even on both sides, which the encoder needs.
+    public static func outputSize(width: Int, height: Int) -> (width: Int, height: Int) {
+        let longer = max(width, height)
+        guard longer > 0 else { return (0, 0) }
+        let scale = min(1, Double(longestSide) / Double(longer))
+        func even(_ value: Int) -> Int { max(2, Int((Double(value) * scale).rounded()) & ~1) }
+        return (even(width), even(height))
     }
 
     /// Whether the re-saved copy may replace the original: it plays, it's the same length,
@@ -69,7 +82,9 @@ public final class VideoShrinkLedger: @unchecked Sendable {
     private let key: String
     private let lock = NSLock()
 
-    public init(defaults: UserDefaults = .standard, key: String = "storage.videosChecked") {
+    /// `.v2` since the target moved to 5 Mbps: videos settled under the 1080p-preset rule are
+    /// looked at again under the new one.
+    public init(defaults: UserDefaults = .standard, key: String = "storage.videosChecked.v2") {
         self.defaults = defaults
         self.key = key
     }
@@ -113,11 +128,11 @@ public struct VideoCensus: Sendable, Equatable {
     public var unreadable = Group()
     /// Total length of the videos that could be read.
     public var seconds: Double = 0
-    /// What the readable ones would take at 720p HEVC, never more than they take now.
-    public var bytesAt720 = 0
+    /// What the readable ones would take at the shrink's bitrate, never more than now.
+    public var bytesAtTarget = 0
 
-    /// About what 720p HEVC with sound comes out at, in bytes per second (4.2 Mbps).
-    public static let bytesPerSecondAt720 = 525_000
+    /// What a re-saved video with its sound comes to, in bytes per second.
+    public static let bytesPerSecondAtTarget = (VideoShrink.targetBitrate + 128_000) / 8
 
     public init() {}
 
@@ -141,7 +156,7 @@ public struct VideoCensus: Sendable, Equatable {
         default: smaller.count += 1; smaller.bytes += video.bytes
         }
         seconds += video.seconds
-        bytesAt720 += min(video.bytes, Int(video.seconds * Double(Self.bytesPerSecondAt720)))
+        bytesAtTarget += min(video.bytes, Int(video.seconds * Double(Self.bytesPerSecondAtTarget)))
     }
 }
 

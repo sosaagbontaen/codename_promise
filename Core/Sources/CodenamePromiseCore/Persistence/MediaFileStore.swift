@@ -211,7 +211,7 @@ public struct MediaFileStore: Sendable {
     /// Puts `replacement` where the bytes at `relativePath` are, in one step, and returns the
     /// new size.
     ///
-    /// For a video re-saved smaller (ADR-026). The path doesn't change, so no record does:
+    /// For a video re-saved smaller (ADR-027). The path doesn't change, so no record does:
     /// whatever pointed at the old bytes points at the new ones. The swap is the file
     /// system's own replace, so a crash leaves the old file or the new one, never neither;
     /// until it succeeds the original is untouched, and on failure `replacement` is left for

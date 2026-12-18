@@ -2,7 +2,7 @@ import CodenamePromiseCore
 import SwiftUI
 
 /// What the journal takes on this iPhone, as one bar, and the two ways to give some back.
-/// Both are asked for, never automatic the first time. See ADR-026.
+/// Both are asked for, never automatic the first time. See ADR-027.
 struct StorageView: View {
     let storage: StorageCoordinator
     @State private var confirmingShrink = false
@@ -133,9 +133,9 @@ struct StorageView: View {
                     .confirmationDialog("Shrink your videos?", isPresented: $confirmingShrink, titleVisibility: .visible) {
                         Button("Shrink videos") { Task { await storage.shrinkAll() } }
                     } message: {
-                        Text("Each video is saved again at 1080p, replacing the full-size original once the smaller copy has been checked. Videos already in your Photos library stay there at full size.")
+                        Text("Each video is saved again at 1080p and 5 Mbps, replacing the original once the smaller copy has been checked. Videos already in your Photos library stay there at full size.")
                     }
-                } else {
+                } else if storage.usage != nil {
                     Label("Videos are already compact", systemImage: "checkmark.circle.fill")
                         .foregroundStyle(Brand.reached)
                 }
@@ -172,10 +172,10 @@ struct StorageView: View {
             default:
                 if storage.importCopiesInTheWay && storage.videosToCheck > 0 {
                     Text("Remove import copies first. While they\u{2019}re there, a shrunk video shares nothing with them, so it adds space instead of freeing it.")
-                } else if storage.videosToCheck == 0 {
-                    Text("Every video has been checked. Videos already at 1080p were left as they are, since saving them again at the same size frees almost nothing. New videos are shrunk as they arrive.")
+                } else if storage.videosToCheck == 0 && storage.usage != nil {
+                    Text("Every video has been checked. Ones already small for their length were left as they are. New videos are shrunk as they arrive.")
                 } else {
-                    Text("Videos were kept exactly as your camera recorded them, some in 4K. Saving those at 1080p, the size iPhone records by default, frees most of their space. Videos already at 1080p are left as they are.")
+                    Text("Videos were kept exactly as your camera recorded them. Saving them at 1080p and 5 Mbps frees about 40% of a typical iPhone video, with no difference you can see at normal size. Ones already that small are left as they are.")
                 }
             }
         }
@@ -203,7 +203,7 @@ struct StorageView: View {
             } header: {
                 Text("What\u{2019}s in your videos")
             } footer: {
-                Text("\(hours(census.seconds)) of video in all, at about \(mbps(census.averageBitrate)) on average. At 720p, they\u{2019}d take about \(StorageCoordinator.size(census.bytesAt720)) instead of \(StorageCoordinator.size(census.readableBytes)).")
+                Text("\(hours(census.seconds)) of video in all, at about \(mbps(census.averageBitrate)) on average. Shrunk to 5 Mbps, they\u{2019}d take about \(StorageCoordinator.size(census.bytesAtTarget)) instead of \(StorageCoordinator.size(census.readableBytes)).")
             }
         } else if let read = storage.censusRead {
             Section {

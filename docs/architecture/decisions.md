@@ -554,7 +554,7 @@ simply refuses to let two schema versions describe the same shape (ADR-008a rule
 **When you add a schema version, add its fixture case here.** A migration is untested until
 something has actually been through it, and this is the only suite that can be.
 
-### ADR-026 · Videos are kept at 1080p, and an import's source folder is cleaned up
+### ADR-027 · Videos are kept at 1080p and 5 Mbps, and an import's source folder is cleaned up
 **Status:** Accepted · [`VideoShrink.swift`](../../Core/Sources/CodenamePromiseCore/Storage/VideoShrink.swift), [`ImportCopies.swift`](../../Core/Sources/CodenamePromiseCore/Storage/ImportCopies.swift), [`StorageTests.swift`](../../Core/Tests/CodenamePromiseCoreTests/StorageTests.swift)
 
 On the first real journal the app took 90 GB of a phone. Two causes, both ours:
@@ -569,8 +569,21 @@ On the first real journal the app took 90 GB of a phone. Two causes, both ours:
 
 **Decided:**
 
-- A video is re-saved at 1080p HEVC (`AVAssetExportPresetHEVC1920x1080`, what Fill in from
-  Photos already stores) when it's over 1080p or over 10 Mbps and at least 8 MB. The copy
+- A video is re-saved as HEVC at no more than 1080p and 5 Mbps when it's over 1080p or over
+  6.5 Mbps and at least 8 MB. It was first the `AVAssetExportPresetHEVC1920x1080` preset, but
+  that picks its own bitrate: on the real journal it shrank 112 of 1,260 videos, because most
+  were already 1080p at about 8 Mbps, and it made one sample 69 MB video 75 MB. A side-by-side
+  of that sample settled the target: 5 Mbps looked the same as the original at normal size
+  and freed 46%; 720p freed 59% but faces and fabric were visibly softer. The encode is
+  `AVAssetReader` into `AVAssetWriter`, sound copied without re-encoding, orientation and
+  colour carried over, HDR kept as 10-bit. It isn't optimized for streaming: that extra pass
+  stalled on the simulator and left a full-size temporary file each time, and leftovers
+  (`shrink-*` in tmp) are swept before every pass. The ledger moved to a new key with the
+  target, so every video is looked at again under the new rule.
+- A run can't start while the import folder still holds copies the journal shares bytes with
+  (APFS clones): shrinking a video then adds a file without freeing the old one, which is how
+  the first run filled the phone. Files a cleanup proved unmatched don't count. Each video also
+  needs free space for its copy plus 2 GB, or the run pauses and says so. The copy
   replaces the original at the same path, so no record changes and sync isn't dirtied
   (`contentHash` covers media ids only). It replaces it only if it has a picture, kept its
   sound, is within 1% (or half a second) of the original's length, and is at most 80% of its
